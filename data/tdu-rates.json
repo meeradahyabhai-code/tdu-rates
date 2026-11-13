@@ -2,7 +2,7 @@
   "source": "https://www.puc.texas.gov/industry/electric/rates/tdr/",
   "reports": "https://ftp.puc.texas.gov/public/puct-info/industry/electric/rates/tdr/tdu/",
   "coverage": "Texas TDU residential delivery charges only",
-  "csvSha256": "316323d4b010a3c6c128c4b41b8f6b93c73b7fd12691423c307445276070d12a",
+  "csvSha256": "38d8193b0f84e8d832a64c20a295a37f9900df0b3bc07f748ddadcc25beadbe9",
   "utilities": {
     "ONCOR": {
       "name": "Oncor Electric Delivery",
@@ -15,8 +15,8 @@
     "CNP": {
       "name": "CenterPoint Energy Houston Electric",
       "monthlyCharge": 4.9,
-      "perKwh": 0.065333,
-      "startDate": "10/04/2026",
+      "perKwh": 0.065611,
+      "startDate": "11/13/2026",
       "endDate": "02/28/2027",
       "expired": false
     },
