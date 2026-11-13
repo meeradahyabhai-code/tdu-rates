@@ -619,6 +619,19 @@ def t_equal_date_equal_values_report_both_sources():
     eq(agreements, ["CNP"])
 
 
+def t_same_date_puct_rounding_cannot_hide_txu_conflict():
+    effective = date(2026, 11, 1)
+    puct = m.Rate("AEPCC", 3.24, .057, effective, 60.15,
+                  "PUCT", puct_published_bill=True)
+    rounded = m.Rate("AEPCC", 3.24, .057, effective, 60.24, "TXU")
+    precise = m.Rate("AEPCC", 3.24, .056898, effective, 60.14, "TXU")
+    assert m._same_rate(puct, rounded)
+    assert m._same_rate(puct, precise)
+    assert not m._same_rate(rounded, precise)
+    for candidates in ([rounded, precise], [precise, rounded]):
+        raises(lambda: m.merge_sources([puct], candidates), "SOURCE CONFLICT for AEPCC")
+
+
 def t_csv_same_date_conflict_cannot_hide_behind_newer_candidate():
     rows = _rows()
     old = _rate("ONCOR", 4.23, .099999, date(2026, 3, 1))
@@ -751,3 +764,13 @@ if __name__ == "__main__":
         check(name[2:], fn)
     print("\nFAILED: " + ", ".join(failures) if failures else "\nall passed")
     sys.exit(1 if failures else 0)
+else:
+    import pytest
+
+    @pytest.mark.parametrize("fn", [f for n, f in sorted(globals().items())
+                                   if n.startswith("t_") and callable(f)],
+                             ids=lambda fn: fn.__name__[2:])
+    def test_offline(fn):
+        with patch.object(m, "_get", side_effect=AssertionError("unexpected network access")), \
+             patch.object(m, "fetch_txu", return_value=[]), redirect_stdout(io.StringIO()):
+            fn()

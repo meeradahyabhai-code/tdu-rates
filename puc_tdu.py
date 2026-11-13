@@ -50,8 +50,9 @@ class Rate:
     monthly: float  # customer charge + metering charge
     per_kwh: float  # volumetric charge as published
     effective: date
-    bill_1000: float  # PUCT's own average 1,000 kWh bill, used as a checksum
+    bill_1000: float | None  # published by PUCT, calculated for TXU, absent for CSV
     source: str
+    puct_published_bill: bool = False
 
     @property
     def derived_per_kwh(self) -> float:
@@ -176,7 +177,8 @@ def parse_pdf(csv_code: str) -> Rate:
     per_kwh = val(r"Volumetric Charge", block)
     bill_1000 = val(r"Average Residential Customer Bill \(1,?000 kWh\)", text)
 
-    return Rate(csv_code, round(monthly, 2), per_kwh, eff, bill_1000, f"{stem}_Rate_Report.pdf")
+    return Rate(csv_code, round(monthly, 2), per_kwh, eff, bill_1000,
+                f"{stem}_Rate_Report.pdf", puct_published_bill=True)
 
 
 def parse_html() -> tuple[dict[str, dict[str, float]], date | None]:
@@ -249,7 +251,7 @@ def fetch_all(strict: bool = True) -> list[Rate]:
                 problems.append(f"{code}: PUCT page average bill doesn't reconcile")
             # Retain both dates until merge_sources has checked all conflicts.
             rates.append(Rate(code, h["monthly"], h["per_kwh"], html_eff,
-                              h["bill_1000"], PAGE_URL))
+                              h["bill_1000"], PAGE_URL, puct_published_bill=True))
 
     if problems:
         raise SystemExit("SOURCE DISAGREEMENT, refusing to write:\n  " + "\n  ".join(problems))
@@ -387,17 +389,23 @@ def fetch_txu() -> list[Rate]:
 
 def merge_sources(puct: list[Rate], txu: list[Rate]) -> tuple[list[Rate], list[str]]:
     """Check all dates for conflicts, then select the newest rate per utility."""
-    dated, origins = {}, {}
+    dated, origins, seen = {}, {}, {}
     for origin, candidates in (("PUCT", puct), ("TXU", txu)):
         for r in candidates:
             key = (r.utility, r.effective)
+            # The PUCT rounding exception is not transitive; check every pair.
+            prior_candidates = seen.setdefault(key, [])
+            for previous in prior_candidates:
+                if not _same_rate(previous, r):
+                    raise SystemExit(
+                        f"SOURCE CONFLICT for {r.utility} on {_s(r.effective)}: "
+                        f"{' + '.join(sorted(origins[key]))} ${previous.monthly:.2f}/{previous.per_kwh:.8f} vs "
+                        f"{origin} ${r.monthly:.2f}/{r.per_kwh:.8f}; refusing to write")
+            prior_candidates.append(r)
             previous = dated.get(key)
-            if previous and not _same_charges(previous.monthly, previous.per_kwh, r):
-                raise SystemExit(
-                    f"SOURCE CONFLICT for {r.utility} on {_s(r.effective)}: "
-                    f"{' + '.join(sorted(origins[key]))} ${previous.monthly:.2f}/{previous.per_kwh:.8f} vs "
-                    f"{origin} ${r.monthly:.2f}/{r.per_kwh:.8f}; refusing to write")
-            dated.setdefault(key, r)
+            if (previous is None or (previous.per_kwh == round(previous.per_kwh, 3)
+                                     and r.per_kwh != round(r.per_kwh, 3))):
+                dated[key] = r
             origins.setdefault(key, set()).add(origin)
     newest = {}
     for r in dated.values():
@@ -410,6 +418,23 @@ def merge_sources(puct: list[Rate], txu: list[Rate]) -> tuple[list[Rate], list[s
 
 def _same_charges(monthly: float, per_kwh: float, rate: Rate) -> bool:
     return abs(monthly - rate.monthly) < 0.005 and abs(per_kwh - rate.per_kwh) < 1e-9
+
+
+def _same_rate(a: Rate, b: Rate) -> bool:
+    """Allow a rounded PUCT rate only when its published bill supports precision."""
+    if _same_charges(a.monthly, a.per_kwh, b):
+        return True
+    if not abs(a.monthly - b.monthly) < 0.005:
+        return False
+    a_rounded = a.per_kwh == round(a.per_kwh, 3)
+    b_rounded = b.per_kwh == round(b.per_kwh, 3)
+    if a_rounded == b_rounded:
+        return False
+    low, precise = (a, b) if a_rounded else (b, a)
+    return (low.per_kwh == round(precise.per_kwh, 3)
+            and low.puct_published_bill
+            and low.bill_1000 is not None
+            and abs(low.derived_per_kwh - precise.per_kwh) <= 2e-5 + 1e-12)
 
 
 def validate_txu_sanity(rates: list[Rate], rows: list[dict]) -> None:
@@ -429,7 +454,8 @@ def validate_csv_sources(rates: list[Rate], rows: list[dict]) -> None:
         for row in rows:
             if (row["utility"] == r.utility and row["startDate"]
                     and _d(row["startDate"]) == r.effective
-                    and not _same_charges(float(row["monthly"]), float(row["perKwh"]), r)):
+                    and not _same_rate(Rate(r.utility, float(row["monthly"]),
+                                            float(row["perKwh"]), r.effective, None, "CSV"), r)):
                 raise SystemExit(
                     f"SOURCE CONFLICT for {r.utility} on {_s(r.effective)}: "
                     f"CSV ${row['monthly']}/{row['perKwh']} vs {r.source} "
@@ -529,8 +555,8 @@ def plan_updates(rows: list[dict], rates: list[Rate], per_kwh_decimals: int = 8)
         if cur and _d(cur["startDate"]) > r.effective:
             ahead.append((r, cur))
             continue
-        if cur and abs(float(cur["perKwh"]) - r.per_kwh) < 1e-9 \
-                and abs(float(cur["monthly"]) - r.monthly) < 0.005:
+        if cur and _same_rate(Rate(r.utility, float(cur["monthly"]),
+                                  float(cur["perKwh"]), _d(cur["startDate"]), None, "CSV"), r):
             end = _s(season_end(r.effective))
             if _d(cur["endDate"]) < _d(end):
                 extends.append((cur, end))

@@ -35,6 +35,13 @@ Two rules follow, and both matter:
    closed, write nothing, exit non-zero. A wrong delivery rate silently misprices
    every bill check; a stale one is recoverable.
 
+Three-decimal PUCT prints count as agreement with a more precise rate only when the
+precise rate rounds to that print, monthly charges match within $0.005, and the
+published PUCT average bill implies a rate within 0.000020/kWh of the precise rate.
+The precise rate is retained with both origins credited. This accepts November
+2026's AEP prints (0.057/0.056 versus 0.056898/0.055751), including comparisons
+against same-date CSV rows, while the September AEP conflict below still fails.
+
 ## Why it is a date rule and not a hierarchy
 
 Meera, 2026-08-29, correcting an earlier design that had PUCT auto-apply and TXU
