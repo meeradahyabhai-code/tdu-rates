@@ -2,13 +2,13 @@
   "source": "https://www.puc.texas.gov/industry/electric/rates/tdr/",
   "reports": "https://ftp.puc.texas.gov/public/puct-info/industry/electric/rates/tdr/tdu/",
   "coverage": "Texas TDU residential delivery charges only",
-  "csvSha256": "38d8193b0f84e8d832a64c20a295a37f9900df0b3bc07f748ddadcc25beadbe9",
+  "csvSha256": "37c7a2d888f46c8e9fdd4cd77a4d0113f6bda32f6dcdb85b9368cbc158740207",
   "utilities": {
     "ONCOR": {
       "name": "Oncor Electric Delivery",
       "monthlyCharge": 4.06,
-      "perKwh": 0.068673,
-      "startDate": "10/04/2026",
+      "perKwh": 0.0697,
+      "startDate": "12/01/2026",
       "endDate": "02/28/2027",
       "expired": false
     },
@@ -39,8 +39,8 @@
     "TNMP": {
       "name": "Texas-New Mexico Power",
       "monthlyCharge": 7.56,
-      "perKwh": 0.07771,
-      "startDate": "10/01/2026",
+      "perKwh": 0.0934,
+      "startDate": "12/01/2026",
       "endDate": "02/28/2027",
       "expired": false
     }
