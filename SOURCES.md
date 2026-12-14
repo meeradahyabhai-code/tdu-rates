@@ -6,7 +6,9 @@ because the behaviour is not what you would guess and it is not stable.
 
 ## The rule
 
-**The latest effective date wins. No source outranks another.**
+**The latest effective date wins. On the same date, different PUCT and TXU numbers
+use PUCT’s monthly and per-kWh values, with a WARN.** This is the product owner’s
+9 Dec 2026 rule.
 
 The daily job reads **PUCT AND TXU**, applies their merged result, and verifies the
 CSV against that same merged path. Each proposed new row's source appears in the
@@ -16,8 +18,8 @@ in layout mode, including prior tables. After checking all dates for conflicts,
 the latest effective date is selected per utility. The CSV schema is unchanged.
 
 If TXU is unreachable (connection, timeout, or HTTP error), the job falls back to
-PUCT and says so in the output and summary. A malformed TXU sheet or a same-date
-conflict fails closed instead. TXU also covers LUBBOCK; PUCT covers the five TDUs
+PUCT and says so in the output and summary. A malformed TXU sheet or a same-source
+same-date disagreement fails closed. TXU also covers LUBBOCK; PUCT covers the five TDUs
 listed in the coverage invariant below.
 
 | Source | Where | Character |
@@ -31,18 +33,63 @@ Two rules follow, and both matter:
 1. **Sources disagreeing at *different* effective dates is the NORMAL state, not a
    defect.** One of them simply has not caught up. Never "resolve" it by picking a
    favourite source, and never fail a run over it.
-2. **Sources disagreeing on the *same* effective date is a real conflict.** Fail
-   closed, write nothing, exit non-zero. A wrong delivery rate silently misprices
-   every bill check; a stale one is recoverable.
+2. **PUCT and TXU disagreeing on the same effective date uses PUCT.** Print one
+   WARN per utility/date with both monthly and per-kWh values, the gap, and any
+   parsed TXU footnotes whose amounts explain it. The summary says PUCT was used
+   over TXU, for example `[PUCT; TXU differs: 0.068673]`. Two conflicting PUCT
+   entries or two conflicting TXU tables still fail closed, including older dates.
 
 Three-decimal PUCT prints count as agreement with a more precise rate only when the
 precise rate rounds to that print, monthly charges match within $0.005, and the
 published PUCT average bill implies a rate within 0.000020/kWh of the precise rate.
 The precise rate is retained with both origins credited. This accepts November
 2026's AEP prints (0.057/0.056 versus 0.056898/0.055751), including comparisons
-against same-date CSV rows, while the September AEP conflict below still fails.
+against same-date CSV rows. The September AEP values below do not satisfy this
+agreement rule: if published by TXU on the same date, PUCT wins with a WARN. A CSV
+row on that date must still agree with the accepted rate or the run fails closed.
 
-## Why it is a date rule and not a hierarchy
+TXU layout is read by normalized utility names and aliases, including reordered
+columns. Header digits, superscripts and other footnote markers are ignored for
+names. A marker printed on a utility's name text (`ONCOR2`, `CENTRAL1, 2`) is
+attached to that utility; a marker standing alone in the header is attached to
+nothing, because its position is ambiguous (the 12/01/2026 sheet's "3" sits
+between the TNMP and Lubbock columns). Prefix text and markers around total-row labels are allowed. All five
+PUCT TDUs must occur exactly once; missing LUBBOCK and unknown extra columns warn.
+Unknown columns are skipped, but every total row must still contain one value per
+monthly-total dollar cell. Errors include the reconstructed names or rejected text.
+
+TXU footnotes explain gaps in WARN lines and previously stored CSV totals. A parsed note
+explains the gap when it starts on the table’s effective date and adding its
+per-kWh amount and any monthly part to TXU’s values matches PUCT within
+$0.000001/kWh or the bill-backed rounding rule above. Amounts may be cents or
+dollars; credits are negative, including monthly credits. All matching notes are
+shown; missing, ambiguous, wrong-date, or different amounts never block PUCT
+precedence. An unparseable “not reflected” footnote prints a WARN with its raw
+text. A marker that cannot be attributed to a utility warns without blocking rates.
+
+If PUCT advances to a newer effective date while TXU retains an older table, the
+CSV may still hold PUCT’s earlier total. A CSV-versus-TXU difference on the same
+utility/date is allowed only when exactly one parsed footnote of that table
+explains it: CSV = TXU + the note’s per-kWh amount and any monthly part, using the
+same matching rules above. CSV rows carry no published bill, so they cannot supply
+bill-backed rounding evidence. The matching note does not trigger an unattributed
+marker warning. Every other CSV-versus-source difference remains fail-closed.
+
+### December 2026 product decision — revised 9 Dec 2026
+
+The accepted CSV values are ONCOR 4.06 / 0.069700 and TNMP 7.56 / 0.093400,
+effective December 1 through the ordinary season end (February 28, 2027). Their
+previous rows close November 30. TXU’s 0.068673 and 0.077710 differ by 0.001027
+and 0.015690; the Mobile Generation and Interim Surcharge footnotes explain these
+gaps in WARN output. The CSV already carries the charges, so they must not be added
+again. CNP, AEPCC, AEPNC, and LUBBOCK remain unchanged, with AEP’s precise values
+retained by the agreement rule. Rerunning the update is a no-op.
+
+Footnote durations do not schedule a return to an earlier rate. If TXU publishes
+ONCOR 0.068673 effective January 1, 2027 while PUCT still shows December 1, the
+latest-date rule closes the December row on December 31 and adds the January rate.
+
+## Why the latest date still wins
 
 Meera, 2026-08-29, correcting an earlier design that had PUCT auto-apply and TXU
 merely propose:
@@ -60,9 +107,9 @@ Verified on 924 bills, with a control:
 
 The ONCOR row is the control: it rules out "TXU is just closer by luck."
 
-But TXU won there **because it was fresher, not because it is better.** That
-distinction is the whole design. Encode freshness, never a ranking — see the next
-section for why that is not academic.
+TXU won there because it carried the newer effective date. That rule still
+applies across dates; the December 9 decision gives PUCT precedence only when
+the effective dates match.
 
 The bills were EVIDENCE for this rule. They are never an INPUT. This repo is
 standalone and feeds bill-check, the published JSON and the consumer dispatch; it
@@ -95,7 +142,7 @@ PUCT published the September rates on time; TXU had not yet updated. **Anything 
 had hardcoded "TXU is the current one" would have been wrong on this date.** The date
 rule handled it with no change.
 
-## Open conflict as of 2026-09-01
+## Historical conflict as of 2026-09-01
 
 PUCT and the supplier sheet both claim effective **09/01/2026** and disagree on the
 two AEP utilities. Four of six agree exactly:
@@ -117,7 +164,8 @@ Note what the implied values are close to: TXU's 08/28 figures were AEPCC 0.0578
 and AEPNC 0.056677. So PUCT's "09/01" AEP numbers look like the 08/28 rates
 recarried under a new date, while the supplier's AEP numbers are different again.
 
-**Unresolved. Do not assume either is right.** Cheapest ways to settle it, in order:
+At the time this was unresolved. The following were the investigation options;
+the December 9 PUCT/TXU rule above now governs automated source selection:
 1. Wait for TXU to publish its 09/01 sheet and see which it matches.
 2. Ask the supplier to confirm the two AEP figures.
 3. Once September AEP bills exist, derive the rate from them:
@@ -170,21 +218,24 @@ to distrust is any code path that treats "nothing to do" as "nothing is wrong."
 
 ## What refuses to write
 
-- Published sources disagree on charges **for the same effective date**, including
-  an older table in the TXU PDF
+- Entries within the same source disagree on charges for the same utility and
+  effective date, including an older TXU table
 - PUCT's own published average 1,000 kWh bill does not reconcile with the charges on
   the same report
-- A report's layout changed enough that a row is missing, duplicated, or has the
-  wrong column count
-- A source has different charges for the same effective date as the CSV row —
-  that is rewriting history, not appending to it. Older source dates are normal lag;
-  newer CSV rows are kept and reported.
+- A report's layout changed enough that a required utility or total row is missing
+  or duplicated, or values do not match the monthly-total ruler's column count
+- The accepted source rate differs from a CSV row on the same effective date,
+  unless exactly one parsed TXU footnote explains the CSV total as described above.
+  Every date is checked before selecting the latest; when PUCT and TXU differ,
+  validation uses PUCT and excludes TXU’s losing value. Older source dates are
+  normal lag; newer CSV rows are kept and reported.
 - No utility on a new TXU sheet matches any rate already on file (sanity check)
 - Any Texas TDU would be left with no row in force today, and the report gives no way to
   extend or append one
 
 `--no-strict` is a deprecated compatibility flag. It no longer downgrades any
-validation: same-date conflicts always fail closed, write nothing, and exit non-zero.
+validation: same-source and CSV history conflicts fail closed, write nothing,
+and exit non-zero. Same-date PUCT/TXU differences use PUCT with a WARN.
 
 ## The manual exception
 
@@ -195,7 +246,7 @@ Designed, **not yet built** as of 2026-09-01. The CLI today is `--apply` and
   refuses to run without the attribution.
 - The only path allowed past the rewrite-history guard and the same-date conflict
   gate, and only for the utilities its file names.
-- Provenance goes to a sidecar `data/provenance.json`. **The CSV schema is frozen** at
+- Proposed provenance would go to `data/provenance.json`. **The CSV schema is frozen** at
   `utility,monthly,perKwh,startDate,endDate` — consumers verify that header, so a new
   column breaks all of them.
 - **Reconcile-on-catch-up:** when a published source finally covers that effective

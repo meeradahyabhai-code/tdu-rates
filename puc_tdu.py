@@ -1,7 +1,9 @@
 """Pull Texas residential TDU rates from PUCT and TXU and keep the CSV current.
 
-Latest effective date wins; no source outranks another. Same-date disagreement
-fails closed. PUCT reports are checked against its HTML page and average bills.
+Latest effective date wins; PUCT wins same-date differences with TXU, with a WARN
+naming both rates and any explanatory TXU footnotes. Same-source disagreements
+and conflicts with accepted rates in CSV history fail closed.
+PUCT reports are checked against its HTML page and average bills.
 If TXU is unreachable, report the fallback and continue with PUCT alone.
 """
 
@@ -12,7 +14,7 @@ import csv
 import io
 import re
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, timedelta
 from urllib.parse import urljoin
 
@@ -43,6 +45,34 @@ TXU_HEADERS = (
     ("LUBBOCK", "LUBBOCK POWER AND LIGHT"),
 )
 
+TXU_ALIASES = {
+    "ONCOR": ("ONCOR",),
+    "CNP": ("CENTERPOINT ENERGY", "CENTERPOINT"),
+    "AEPCC": ("AEP TEXAS CENTRAL",),
+    "AEPNC": ("AEP TEXAS NORTH",),
+    "TNMP": ("TEXAS NEW MEXICO POWER", "TNMP"),
+    "LUBBOCK": ("LUBBOCK POWER AND LIGHT", "LUBBOCK POWER & LIGHT", "LP&L"),
+}
+
+
+@dataclass(frozen=True)
+class TemporaryCharge:
+    marker: int
+    name: str
+    amount: float  # dollars per kWh
+    start: date
+    months: int
+    raw: str
+    monthly: float | None = None  # dollars per month, when the note has a monthly part
+
+
+@dataclass(frozen=True)
+class TxuTable:
+    header_markers: tuple[int, ...]
+    footnotes: tuple[TemporaryCharge, ...]
+    unparsed_footnotes: tuple[str, ...]
+    utility_markers: tuple[int, ...] = ()
+
 
 @dataclass
 class Rate:
@@ -53,6 +83,8 @@ class Rate:
     bill_1000: float | None  # published by PUCT, calculated for TXU, absent for CSV
     source: str
     puct_published_bill: bool = False
+    txu_table: TxuTable | None = None
+    origin: str | None = None
 
     @property
     def derived_per_kwh(self) -> float:
@@ -228,7 +260,7 @@ def parse_html() -> tuple[dict[str, dict[str, float]], date | None]:
 
 
 def fetch_all(strict: bool = True) -> list[Rate]:
-    # `strict` is retained for CLI/API compatibility; conflicts always fail closed.
+    # `strict` is retained for CLI/API compatibility; PUCT conflicts fail closed.
     html, html_eff = parse_html()
     rates, problems = [], []
     for code in UTILITIES:
@@ -270,71 +302,166 @@ def _txu_pdf_url(page_html: str) -> str:
     return urljoin(TXU_PAGE_URL, hrefs[0])
 
 
-def _txu_header_names(text: str) -> list[str]:
-    """Rebuild the six wrapped utility names using layout-mode column offsets."""
+# Remove markers before assembling wrapped names, including standalone markers.
+# Retain their column attachment for unattributed-marker diagnostics.
+_SUPERSCRIPTS = str.maketrans("¹²³⁴⁵⁶⁷⁸⁹⁰", "1234567890")
+_MARKERS = r"[0-9¹²³⁴⁵⁶⁷⁸⁹⁰]+(?:[ \t]*,[ \t]*[0-9¹²³⁴⁵⁶⁷⁸⁹⁰]+)*|[*†‡]"
+
+
+def _txu_header_details(text: str) -> tuple[list[str], tuple[int, ...], list[tuple[int, ...]]]:
+    """Rebuild wrapped names using the monthly total's dollar-cell positions."""
     title = re.search(r"^.*TDU Delivery Charges\s+\(Total Per Month & Total Per kWh by TDU\).*$",
                       text, re.I | re.M)
-    ruler = re.search(r"^.*Total\s+TDU\s+Charges\s+Per\s+Month\s*:.*$", text, re.I | re.M)
+    ruler = re.search(r"^.*Total\s+TDU\s+Charges\s+Per\s+Month[^:\n]*:.*$", text, re.I | re.M)
     if not title or not ruler or ruler.start() <= title.end():
-        raise ValueError("TXU table header: could not find title and column ruler")
+        raise ValueError(f"TXU table header: could not find title and column ruler; read {text!r}")
 
-    dollar_x = [ruler.start() - text.rfind("\n", 0, ruler.start()) - 1 + m.start()
-                for m in re.finditer(r"\$\d[\d,]*\.\d+", ruler.group(0))]
-    if len(dollar_x) != len(TXU_HEADERS):
-        raise ValueError(f"TXU table header: expected 6 columns in ruler, got {len(dollar_x)}")
+    dollar_x = [m.start() for m in re.finditer(r"\$", ruler.group(0))]
+    if len(dollar_x) < 2:
+        raise ValueError(f"TXU table header: insufficient columns in ruler {ruler.group(0)!r}")
 
     after_title = text.find("\n", title.end())
-    ends = [m.start() for pattern in (r"^Customer\s+Charge", r"^\s*TDU Delivery Charges Per Month:")
+    ends = [m.start() for pattern in (r"^\s*Customer\s+Charge", r"^\s*TDU Delivery Charges Per Month:")
             if (m := re.search(pattern, text[after_title + 1:ruler.start()], re.I | re.M))]
     if not ends:
-        raise ValueError("TXU table header: could not isolate header before value rows")
+        raise ValueError(f"TXU table header: could not isolate header before value rows; read {text!r}")
     header = text[after_title + 1:after_title + 1 + min(ends)]
 
-    # The dollar sign is near the centre of each numeric cell, not its left edge.
-    # Extrapolate the first edge by half the distance to the next column.
     first_edge = dollar_x[0] - (dollar_x[1] - dollar_x[0]) // 2
     boundaries = [first_edge] + [(a + b) // 2 for a, b in zip(dollar_x, dollar_x[1:])] + [10**9]
-    columns: list[list[str]] = [[] for _ in TXU_HEADERS]
+    columns: list[list[str]] = [[] for _ in dollar_x]
+    markers = set()
+    column_markers = [set() for _ in dollar_x]
     for line in header.splitlines():
-        for chunk in re.finditer(r"\S(?:.*?\S)?(?=\s{2,}|$)", line):
-            if chunk.start() < boundaries[0]:
+        for chunk in re.finditer(r"\S+(?: \S+)*", line):
+            clean = re.sub(_MARKERS, "", chunk.group()).strip()
+            if clean and chunk.start() < boundaries[0]:
                 continue
+            numbers = {int(n) for marker in re.finditer(_MARKERS, chunk.group())
+                       for n in re.findall(r"[0-9]+", marker.group().translate(_SUPERSCRIPTS))}
+            markers.update(numbers)
             overlaps = [max(0, min(chunk.end(), boundaries[i + 1])
                                 - max(chunk.start(), boundaries[i]))
-                        for i in range(len(TXU_HEADERS))]
-            if max(overlaps):
-                columns[overlaps.index(max(overlaps))].append(chunk.group())
+                        for i in range(len(columns))]
+            if clean and max(overlaps):
+                column = overlaps.index(max(overlaps))
+                columns[column].append(clean)
+                # A marker belongs to a utility only when it is printed on that
+                # utility's name text. A standalone marker's position is ambiguous.
+                column_markers[column].update(numbers)
 
-    names = []
-    for chunks in columns:
-        name = re.sub(r"\s+", " ", " ".join(chunks).upper()).strip()
-        name = re.sub(r"(?<=[A-Z])\d+(?:\s*,\s*\d+)*$", "", name).strip()
-        names.append(name)
-    return names
+    names = [re.sub(r"\s+", " ", " ".join(chunks).upper()).strip() for chunks in columns]
+    return names, tuple(sorted(markers)), [tuple(sorted(m)) for m in column_markers]
 
 
-def _txu_header_order(text: str) -> list[str]:
-    """Read and strictly validate utility names, never a fixed column index."""
+def _txu_header(text: str) -> tuple[list[str], tuple[int, ...]]:
+    names, markers, _ = _txu_header_details(text)
+    return names, markers
+
+
+def _txu_header_names(text: str) -> list[str]:
+    return _txu_header(text)[0]
+
+
+def _txu_name(name: str) -> str:
+    return " ".join(re.sub(r"[^A-Z0-9\s]", " ", name.upper()).split())
+
+
+def _txu_header_order(text: str) -> list[str | None]:
+    """Map names to columns; every published PUCT TDU must occur exactly once."""
     names = _txu_header_names(text)
-    labels = [label for _, label in TXU_HEADERS]
-    if names != labels:
-        if sorted(names) == sorted(labels):
-            raise ValueError(f"TXU table header: unexpected utility order {names!r}")
-        missing = next((label for label in labels if label not in names), None)
-        if missing:
-            raise ValueError(f"TXU table header: expected utility {missing!r}")
-        raise ValueError(f"TXU table header: unexpected utility sequence {names!r}")
-    return [code for code, _ in TXU_HEADERS]
+    aliases = {_txu_name(alias): code for code, labels in TXU_ALIASES.items() for alias in labels}
+    order = [aliases.get(_txu_name(name)) for name in names]
+    for code in UTILITIES:
+        if order.count(code) != 1:
+            raise ValueError(f"TXU table header: expected utility {code!r} exactly once, "
+                             f"found {order.count(code)}; names read per column: {names!r}")
+    if order.count("LUBBOCK") > 1:
+        raise ValueError(f"TXU table header: duplicate LUBBOCK; names read per column: {names!r}")
+    if "LUBBOCK" not in order:
+        print(f"WARN TXU table: LUBBOCK missing; names read per column: {names!r}")
+    for name, code in zip(names, order):
+        if code is None:
+            print(f"WARN TXU table: skipping unrecognised column {name!r}; names read: {names!r}")
+    return order
 
 
 def _txu_row(text: str, label: str, count: int) -> list[float]:
-    matches = re.findall(r"^[ \t]*" + label + r"[ \t]*:([^\n]+)", text, re.I | re.M)
+    # Only marker characters may intervene between the label and its colon.
+    marker_chars = r"[ \t0-9¹²³⁴⁵⁶⁷⁸⁹⁰,*†‡]*"
+    matches = list(re.finditer(label + marker_chars + r":([^\n]*)", text, re.I))
     if len(matches) != 1:
-        raise ValueError(f"TXU table: expected exactly one {label!r} row, got {len(matches)}")
-    vals = [float(v.replace(",", "")) for v in re.findall(r"-?\d[\d,]*\.\d+", matches[0])]
-    if len(vals) != count:
-        raise ValueError(f"TXU table: expected {count} values on {label!r}, got {vals}")
+        raise ValueError(f"TXU table: expected exactly one {label!r} row, got {len(matches)}; "
+                         f"table read: {text!r}")
+    match = matches[0]
+    line_start = text.rfind("\n", 0, match.start()) + 1
+    line_end = text.find("\n", match.end())
+    line = text[line_start:line_end if line_end != -1 else len(text)]
+    # Parse complete cells, not just any decimals in arbitrary text. This avoids
+    # silently accepting malformed/sign-flipped numbers or borrowing footnotes.
+    tail = re.sub(r"^[ \t]*(?:[¹²³⁴⁵⁶⁷⁸⁹⁰*†‡]+|[0-9]+(?:,[0-9]+)*(?=[ \t]+|\$))?[ \t]*",
+                  "", match.group(1))
+    number = r"(-?(?:\d{1,3}(?:,\d{3})+|\d+)\.\d+)"
+    unit = r"\$\s*" + number if "Month" in label else number + r"\s*¢"
+    cells = list(re.finditer(unit, tail))
+    residue = re.sub(unit, "", tail).strip()
+    vals = [float(cell.group(1).replace(",", "")) for cell in cells]
+    if len(vals) != count or residue:
+        raise ValueError(f"TXU table: expected {count} values on {label!r}, got {vals}; rejected line {line!r}")
     return vals
+
+
+def _txu_footnotes(text: str) -> tuple[tuple[TemporaryCharge, ...], tuple[str, ...]]:
+    """Read numbered, possibly wrapped notes; warn on unparsed exclusions."""
+    from datetime import datetime
+    notes, unparsed = [], []
+    # Start after the totals so a standalone header marker cannot become a note.
+    totals = list(re.finditer(r"Total\s+TDU\s+Charges\s+Per\s+kWh[^\n]*", text, re.I))
+    tail = text[totals[-1].end():] if totals else ""
+    tail = re.split(r"Prior\s+TDU\s+Delivery\s+Charges:", tail, flags=re.I)[0]
+    blocks = re.split(r"(?m)(?=^[ \t]*[0-9¹²³⁴⁵⁶⁷⁸⁹⁰]+[ \t]+\S)", tail)
+    for raw in blocks:
+        raw = raw.strip()
+        if not re.search(r"not\s+reflected", raw, re.I):
+            continue
+        flat = " ".join(raw.split())
+        pattern = (r"([0-9¹²³⁴⁵⁶⁷⁸⁹⁰]+)\s+For\s+(\d+)\s+months?\s*,?\s*beginning\s+"
+                   r"(\d{1,2}/\d{1,2}/(?:\d{4}|\d{2})|[A-Za-z]+\s+\d{1,2},?\s+\d{4})"
+                   r"\s*,?\s*invoices\s+include\s+an?\s+(.+?)\s+of\s+"
+                   r"(?:(-?\d+(?:\.\d+)?)\s*¢|\$\s*(-?\d+(?:\.\d+)?)|(-?\d+(?:\.\d+)?)\s*\$)"
+                   r"\s+per\s+kWh"
+                   r"(?:\s+and\s+(?:an?\s+)?(?:[A-Za-z][A-Za-z ]*?\s+)?of\s+"
+                   r"(?:(-?\d+(?:\.\d+)?)\s*¢|\$\s*(-?\d+(?:\.\d+)?))\s+per\s+month)?"
+                   r"\s+not\s+reflected\s+in\s+values\s+above\.?")
+        match = re.fullmatch(pattern, flat, re.I)
+        try:
+            if not match:
+                raise ValueError("unrecognised wording")
+            (marker, months, start, name, cents, dollars, suffix_dollars,
+             monthly_cents, monthly_dollars) = match.groups()
+            parsed_date = None
+            for fmt in ("%m/%d/%y", "%m/%d/%Y", "%B %d %Y"):
+                try:
+                    parsed_date = datetime.strptime(start.replace(",", ""), fmt).date()
+                    break
+                except ValueError:
+                    pass
+            if parsed_date is None or int(months) < 1:
+                raise ValueError("invalid date or duration")
+            amount = float(cents) / 100 if cents is not None else float(dollars or suffix_dollars)
+            monthly = (float(monthly_cents) / 100 if monthly_cents is not None
+                       else float(monthly_dollars) if monthly_dollars is not None else None)
+            # A credit lowers the invoice whichever way the sheet signs it.
+            if re.search(r"\bcredit\b", name, re.I):
+                amount = -abs(amount)
+                monthly = -abs(monthly) if monthly is not None else None
+            notes.append(TemporaryCharge(int(marker.translate(_SUPERSCRIPTS)), name,
+                                         round(amount, 8), parsed_date, int(months), raw,
+                                         round(monthly, 4) if monthly is not None else None))
+        except ValueError:
+            print(f"WARN TXU unparsed temporary-charge footnote: {raw}")
+            unparsed.append(raw)
+    return tuple(notes), tuple(unparsed)
 
 
 def parse_txu_text(text: str, source: str = "TXU residential charge sheet",
@@ -349,17 +476,20 @@ def parse_txu_text(text: str, source: str = "TXU residential charge sheet",
     date_pattern = r"Updated\s+([A-Z][a-z]+\s+\d{1,2},\s+\d{4})"
     marks = list(re.finditer(date_pattern, text, re.I))
     if not marks:
-        raise ValueError("TXU sheet: no Updated date found")
+        raise ValueError(f"TXU sheet: no Updated date found; read {text!r}")
     if len(titles) != len(marks) or marks[0].start() < titles[0].start():
-        raise ValueError("TXU sheet: expected one dated table per title; layout changed")
+        raise ValueError(f"TXU sheet: expected one dated table per title; read {text!r}")
     rates = []
     for i, title in enumerate(titles):
         end = titles[i + 1].start() if i + 1 < len(titles) else len(text)
         table = text[title.start():end]
         dates = re.findall(date_pattern, table, re.I)
         if len(dates) != 1:
-            raise ValueError("TXU table: expected exactly one Updated date")
-        eff = datetime.strptime(re.sub(r"\s+", " ", dates[0]).title(), "%B %d, %Y").date()
+            raise ValueError(f"TXU table: expected exactly one Updated date; read {table!r}")
+        try:
+            eff = datetime.strptime(re.sub(r"\s+", " ", dates[0]).title(), "%B %d, %Y").date()
+        except ValueError as exc:
+            raise ValueError(f"TXU table: invalid Updated date {dates[0]!r}") from exc
         if eff > latest:
             print(f"WARN TXU table from {source}: skipping Updated {_s(eff)}; "
                   f"more than 120 days after today ({_s(today)}), likely a source date typo")
@@ -367,9 +497,12 @@ def parse_txu_text(text: str, source: str = "TXU residential charge sheet",
         order = _txu_header_order(table)
         monthly = _txu_row(table, r"Total\s+TDU\s+Charges\s+Per\s+Month", len(order))
         cents = _txu_row(table, r"Total\s+TDU\s+Charges\s+Per\s+kWh", len(order))
+        footnotes, unparsed = _txu_footnotes(table)
+        _, markers, column_markers = _txu_header_details(table)
         rates.extend(Rate(code, round(monthly[j], 2), round(cents[j] / 100, 8), eff,
-                          round(monthly[j] + 10 * cents[j], 2), source)
-                     for j, code in enumerate(order))
+                          round(monthly[j] + 10 * cents[j], 2), source,
+                          txu_table=TxuTable(markers, footnotes, unparsed, column_markers[j]))
+                     for j, code in enumerate(order) if code is not None)
     if not rates:
         raise ValueError(f"TXU sheet from {source}: no usable tables; all Updated dates are "
                          f"more than 120 days after today ({_s(today)}); refusing to use future rates")
@@ -381,38 +514,130 @@ def fetch_txu() -> list[Rate]:
     pdf_url = _txu_pdf_url(page)
     reader = PdfReader(io.BytesIO(_get(pdf_url).content))
     # Layout mode keeps each table row together, which lets the parser verify that
-    # exactly six values follow each total instead of borrowing from a later row.
+    # exactly one value per column follows each total, without borrowing later rows.
     text = "\n".join(page.extract_text(extraction_mode="layout") or ""
                      for page in reader.pages)
     return parse_txu_text(text, pdf_url)
 
 
-def merge_sources(puct: list[Rate], txu: list[Rate]) -> tuple[list[Rate], list[str]]:
-    """Check all dates for conflicts, then select the newest rate per utility."""
-    dated, origins, seen = {}, {}, {}
+def _with_charge(base: Rate, per_kwh: float, monthly: float | None) -> Rate:
+    return replace(base, per_kwh=base.per_kwh + per_kwh,
+                   monthly=round(base.monthly + (monthly or 0), 2))
+
+
+def _includes_charge(puct: Rate, base: Rate, per_kwh: float, monthly: float | None) -> bool:
+    """PUCT's figure equals the base plus the charge (per kWh and any monthly part)."""
+    combined = _with_charge(base, per_kwh, monthly)
+    if abs(puct.monthly - combined.monthly) >= 0.005:
+        return False
+    return (abs(combined.per_kwh - puct.per_kwh) <= 1e-6 + 1e-12
+            or _same_rate(puct, combined))
+
+
+def _matching_footnotes(puct: Rate, base: Rate) -> list[TemporaryCharge]:
+    if base.txu_table is None:
+        return []
+    return [note for note in base.txu_table.footnotes
+            if note.start == puct.effective == base.effective
+            and _includes_charge(puct, base, note.amount, note.monthly)]
+
+
+def _csv_footnote(row: dict, base: Rate) -> TemporaryCharge | None:
+    """Explain a same-date CSV total using exactly one note from its TXU table."""
+    if (base.txu_table is None or row["utility"] != base.utility
+            or not row["startDate"] or _d(row["startDate"]) != base.effective):
+        return None
+    # CSV history has no published bill; never manufacture rounding evidence.
+    stored = Rate(base.utility, float(row["monthly"]), float(row["perKwh"]),
+                  base.effective, None, "CSV")
+    matches = _matching_footnotes(stored, base)
+    return matches[0] if len(matches) == 1 else None
+
+
+def _difference_warning(puct: Rate, txu: Rate, notes: list[TemporaryCharge]) -> None:
+    gap = f"gap {puct.per_kwh - txu.per_kwh:.8f}"
+    if abs(puct.monthly - txu.monthly) >= 0.005:
+        gap += f", monthly gap ${puct.monthly - txu.monthly:.2f}"
+    explanations = []
+    for note in notes:
+        monthly = f" and ${note.monthly:g}/month" if note.monthly is not None else ""
+        duration = f"{note.months} month" + ("s" if note.months != 1 else "")
+        explanations.append(f"TXU footnote {note.marker} {note.name} "
+                            f"{note.amount * 100:g}¢{monthly} for {duration}")
+    if explanations:
+        gap += " = " + "; ".join(explanations)
+    print(f"WARN {puct.utility} {_s(puct.effective)}: "
+          f"PUCT ${puct.monthly:.2f}/{puct.per_kwh:.8f} vs "
+          f"TXU ${txu.monthly:.2f}/{txu.per_kwh:.8f} ({gap}); using PUCT")
+
+
+def merge_sources(puct: list[Rate], txu: list[Rate], rows: list[dict] | None = None
+                  ) -> tuple[list[Rate], list[str]]:
+    """Check each source, prefer PUCT on differences, then select the latest date."""
+    groups = {}
     for origin, candidates in (("PUCT", puct), ("TXU", txu)):
         for r in candidates:
-            key = (r.utility, r.effective)
-            # The PUCT rounding exception is not transitive; check every pair.
-            prior_candidates = seen.setdefault(key, [])
-            for previous in prior_candidates:
-                if not _same_rate(previous, r):
-                    raise SystemExit(
-                        f"SOURCE CONFLICT for {r.utility} on {_s(r.effective)}: "
-                        f"{' + '.join(sorted(origins[key]))} ${previous.monthly:.2f}/{previous.per_kwh:.8f} vs "
-                        f"{origin} ${r.monthly:.2f}/{r.per_kwh:.8f}; refusing to write")
-            prior_candidates.append(r)
-            previous = dated.get(key)
-            if (previous is None or (previous.per_kwh == round(previous.per_kwh, 3)
-                                     and r.per_kwh != round(r.per_kwh, 3))):
-                dated[key] = r
-            origins.setdefault(key, set()).add(origin)
+            groups.setdefault((r.utility, r.effective), {}).setdefault(origin, []).append(r)
+
+    def precise(candidates: list[Rate]) -> Rate:
+        return next((r for r in candidates if r.per_kwh != round(r.per_kwh, 3)), candidates[0])
+
+    # Check every pair within each source first: a rounded PUCT value must not
+    # conceal two disagreeing TXU tables, even when both agree with PUCT.
+    for sources in groups.values():
+        for origin, candidates in sources.items():
+            for i, r in enumerate(candidates):
+                for previous in candidates[:i]:
+                    if not _same_rate(previous, r):
+                        raise SystemExit(
+                            f"SOURCE CONFLICT for {r.utility} on {_s(r.effective)}: "
+                            f"{origin} ${previous.monthly:.2f}/{previous.per_kwh:.8f} vs "
+                            f"{origin} ${r.monthly:.2f}/{r.per_kwh:.8f}; "
+                            "same-source disagreement; refusing to write")
+
+    dated, agreed, checked = {}, set(), []
+    for key, sources in groups.items():
+        published, supplier = sources.get("PUCT", []), sources.get("TXU", [])
+        if published and supplier and any(not _same_rate(p, t) for p in published for t in supplier):
+            p, t = precise(published), precise(supplier)
+            notes = list(dict.fromkeys(note for base in supplier for note in _matching_footnotes(p, base)))
+            _difference_warning(p, t, notes)
+            losing = (f"${t.monthly:.2f}/" if abs(p.monthly - t.monthly) >= 0.005 else "")
+            dated[key] = replace(p, origin=f"PUCT; TXU differs: {losing}{t.per_kwh:g}")
+            checked.append(dated[key])
+        else:
+            dated[key] = precise(published + supplier)
+            checked.extend(published + supplier)
+            if published and supplier:
+                agreed.add(key)
+
+    seen_notes = set()
+    for base in txu:
+        for note in base.txu_table.footnotes if base.txu_table else ():
+            key = (base.source, base.effective, note)
+            if key in seen_notes:
+                continue
+            seen_notes.add(key)
+            table = [r for r in txu if r.source == base.source and r.effective == base.effective]
+            attached = any(r.txu_table and note.marker in r.txu_table.utility_markers for r in table)
+            explained = any(note in _matching_footnotes(p, r) for r in table for p in puct
+                            if p.utility == r.utility and p.effective == r.effective)
+            explained = explained or any(_csv_footnote(row, r) == note
+                                         for r in table for row in rows or [])
+            if not attached and not explained:
+                print(f"WARN TXU footnote {note.marker} {note.name} {note.amount * 100:g}¢ "
+                      f"(table {_s(base.effective)}) could not be attributed to a utility "
+                      f"(marker not attached to a name): {note.raw}")
+    if rows is not None:
+        # Keep every date and agreeing source check; replace cross-source
+        # differences with the accepted PUCT rate, excluding TXU's losing value.
+        validate_csv_sources(checked, rows)
     newest = {}
-    for r in dated.values():
-        if r.utility not in newest or r.effective > newest[r.utility].effective:
-            newest[r.utility] = r
+    for rate in dated.values():
+        if rate.utility not in newest or rate.effective > newest[rate.utility].effective:
+            newest[rate.utility] = rate
     accepted = list(newest.values())
-    agreements = [r.utility for r in accepted if len(origins[(r.utility, r.effective)]) > 1]
+    agreements = [r.utility for r in accepted if (r.utility, r.effective) in agreed]
     return accepted, agreements
 
 
@@ -449,13 +674,14 @@ def validate_txu_sanity(rates: list[Rate], rows: list[dict]) -> None:
 
 
 def validate_csv_sources(rates: list[Rate], rows: list[dict]) -> None:
-    """A newer candidate must not hide a same-date conflict with stored history."""
+    """Check history, allowing CSV totals explained by one same-date TXU note."""
     for r in rates:
         for row in rows:
             if (row["utility"] == r.utility and row["startDate"]
                     and _d(row["startDate"]) == r.effective
                     and not _same_rate(Rate(r.utility, float(row["monthly"]),
-                                            float(row["perKwh"]), r.effective, None, "CSV"), r)):
+                                            float(row["perKwh"]), r.effective, None, "CSV"), r)
+                    and _csv_footnote(row, r) is None):
                 raise SystemExit(
                     f"SOURCE CONFLICT for {r.utility} on {_s(r.effective)}: "
                     f"CSV ${row['monthly']}/{row['perKwh']} vs {r.source} "
@@ -613,7 +839,7 @@ def main(argv: list[str]) -> int:
     p.add_argument("--apply", action="store_true", help="write the changes (default: dry run)")
     p.add_argument("--today", help="MM/DD/YYYY, for coverage testing")
     p.add_argument("--no-strict", action="store_true",
-                   help="deprecated compatibility flag; conflicts still fail closed")
+                   help="deprecated compatibility flag; same-source and CSV conflicts still fail closed")
     a = p.parse_args(argv)
 
     today = _d(a.today) if a.today else date.today()
@@ -626,13 +852,14 @@ def main(argv: list[str]) -> int:
         print(f"WARN TXU unreachable; falling back to PUCT alone: {exc}")
 
     # Conflict checking precedes newest-date selection, including older TXU tables.
-    rates, agreements = merge_sources(puct, txu)
     rows = read_csv(a.csv) if a.csv else []
-    validate_csv_sources(puct + txu, rows)
+    rates, agreements = merge_sources(puct, txu, rows)
     if txu and rows:
         validate_txu_sanity(txu, rows)
 
     def origin(r):
+        if r.origin:
+            return r.origin
         if r.utility in agreements:
             return "PUCT + TXU"
         return "TXU" if r in txu else "PUCT"
@@ -642,7 +869,7 @@ def main(argv: list[str]) -> int:
         note = ""
         # the average bill is published to the cent, so 1e-5 of slack is rounding,
         # not a rounded volumetric
-        if abs(r.derived_per_kwh - r.per_kwh) > 1.1e-5:
+        if r.bill_1000 is not None and abs(r.derived_per_kwh - r.per_kwh) > 1.1e-5:
             note = (f"   (published volumetric is rounded; the ${r.bill_1000} average bill "
                     f"implies {r.derived_per_kwh})")
         print(f"  {r.utility:7} monthly ${r.monthly:>5.2f}   perKwh {r.per_kwh:.8f}  "
@@ -686,6 +913,7 @@ def main(argv: list[str]) -> int:
         print(f"\n{len(adds)} row(s) to add, {len(extends)} row(s) to extend. "
               "Dry run - rerun with --apply to write.")
         return 2
+    # All source/history/coverage validation has completed before writing.
     apply_updates(a.csv, closes, adds, extends)
     failure = _coverage_failure(read_csv(a.csv), today)
     if failure:

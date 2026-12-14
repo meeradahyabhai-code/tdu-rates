@@ -6,6 +6,15 @@
   download timestamped October 6, 2026. Its companion `/tmp/txu.html` links to
   the PDF below. Contains October 4 and September 29, 2026 tables. The current
   sandbox could not independently refetch it (DNS unavailable; web fetch 403).
+- `txu_20261201_res_layout.txt`: downloaded December 7, 2026 and extracted with
+  pypdf 6.14.0 in layout mode. Contains December 1 and November 13, 2026 tables,
+  including the standalone header marker, prefixed total row, and one-month
+  Mobile Generation / Interim Surcharge footnotes.
+
+December PDF:
+https://www.txu.com/-/media/Project/VistraApps/DT/Files/Content-Pages/Help-Center/20261201_-_TDU_Charges_Web_Update_RES_WEB_DEC01_2026_ENG_DETAIL.pdf
+
+PDF SHA-256: `3e47b807accf45bc7cb9b73bbe3fe0b04eab6e58a41a09c827fee92595c42d7c`
 
 Discovery page: https://www.txu.com/help/billing-payments/tdu-charges
 
@@ -22,4 +31,6 @@ text = "\n".join(page.extract_text(extraction_mode="layout") or ""
 ```
 
 The layout text is unmodified. Tests assert all six monthly and per-kWh totals
-for every table and reject swapped columns and missing values in either table.
+for every table, map reordered columns by name, and reject missing values in
+either table. Footnote and PUCT-precedence tests use only these fixtures and supplied PUCT
+values; they make no network calls.

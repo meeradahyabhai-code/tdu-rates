@@ -4,7 +4,7 @@ One canonical copy of the Texas TDU delivery charges, refreshed from PUCT and TX
 schedule, with a push to everything that consumes it. Replaces retyping rates off a
 web page into a CSV once a month and hoping every project got the same numbers.
 
-- `data/tdsp_charges.csv` — the canonical file. Same schema every project already uses.
+- `data/tdsp_charges.csv` — the accepted TDU delivery rates and their dated history, in the existing schema.
 - `data/tdu-rates.json` — the currently-effective rate per Texas TDU, for consumers
   that want today's number without parsing the history, and as the webhook payload.
 - `puc_tdu.py` — the updater.
@@ -39,6 +39,7 @@ python3 puc_tdu.py data/tdsp_charges.csv           # dry run, prints the plan
 python3 puc_tdu.py data/tdsp_charges.csv --apply   # writes
 python3 scripts/emit_json.py                       # rebuild data/tdu-rates.json
 python3 test_puc_tdu.py                            # offline tests, no network
+python3 -m pytest -q tests                        # parser, precedence, and precision regressions
 ```
 
 Exit codes: `0` nothing to do or applied, `2` changes pending in a dry run, `1` a
@@ -53,11 +54,12 @@ rows, all five TDUs present, never shorter than the file it's replacing. Then it
 commits straight to main, which is what makes the new rate deploy on its own, and
 re-reads main afterwards to confirm the file actually landed.
 
-There is no review step, by choice. The gate is the cross-checking here: PUCT and
-TXU must agree for the same effective date, and PUCT's charges must reconcile with
-its own published average bill. Different dates are normal; the latest wins.
-Nothing gets written on a same-date conflict. The realistic failure mode
-without this job isn't a wrong rate, it's a stale one, which is what four months of
+There is no review step, by choice. PUCT's charges must reconcile with its own
+published average bill. Different dates are normal; the latest wins. When PUCT
+and TXU differ for the same utility and effective date, PUCT's monthly and per-kWh
+values win and a WARN prints both values and the gap. Same-source disagreements
+and CSV history conflicts still prevent writes. The realistic failure mode without
+this job isn't a wrong rate, it's a stale one, which is what four months of
 hand-updating produced.
 
 **Not on GitHub** — `consumers/sync-tdu.sh ~/bill-check/data/tdsp_charges.csv`. Same
@@ -77,8 +79,12 @@ consumers' daily cron still keeps everything in sync within a day.
 
 ## Where the numbers come from
 
-The daily job reads **PUCT AND TXU**. The latest effective date wins per utility;
-no source outranks another. See [SOURCES.md](SOURCES.md) for the contract.
+The daily job reads **PUCT AND TXU**. The latest effective date wins per utility.
+Under the product owner’s **9 Dec 2026** rule, same-date differences use PUCT’s
+monthly and per-kWh values and print a WARN. When `_same_rate` establishes agreement,
+the precise value is retained, including bill-backed three-decimal PUCT prints
+(such as AEPCC 0.057 agreeing with TXU 0.056898). See [SOURCES.md](SOURCES.md) for
+the contract.
 
 | | |
 |---|---|
@@ -86,11 +92,36 @@ no source outranks another. See [SOURCES.md](SOURCES.md) for the contract.
 | Rates page | `puc.texas.gov/industry/electric/rates/tdr/` — residential only, used as a second opinion |
 | TXU charge sheet | `txu.com/help/billing-payments/tdu-charges` — discovers the current residential PDF link on each run; parses every dated table in layout mode |
 
-Every TXU table must have the six expected utility columns and six values per
-total row. Cents are converted to dollars per kWh with at least six decimals.
+TXU columns are identified by normalized names and aliases, so reordered columns,
+header footnote markers, and text before total-row labels are tolerated. Each of
+the five PUCT TDUs must appear exactly once. Missing LUBBOCK or an unknown extra
+column produces a warning; unknown columns are skipped. Every total row must have
+one value per dollar cell in the monthly-total ruler. Parse errors show the names
+or rejected text. Cents are converted to dollars per kWh with at least six decimals.
 Conflicts are checked across all dates before choosing each utility's newest rate.
 TXU connection, timeout, or HTTP failures fall back to PUCT with a visible warning
 in the output and daily summary. Invalid TXU content fails closed.
+
+Each same-date PUCT/TXU difference produces one WARN per utility/date, naming
+both rates, the gap, and any parsed TXU footnotes that explain it. The summary
+identifies the choice, for example `[PUCT; TXU differs: 0.068673]`. Footnotes are
+used to explain warnings and recognize previously stored totals; they never change
+the accepted rate or create a separate charge. Credits parse as negative amounts,
+including any monthly part.
+An unattributed marker warns without blocking updates. An unparseable “not
+reflected” footnote warns with its raw text and never blocks a rate.
+
+When PUCT advances to a newer date but TXU retains an older table, a same-date CSV
+total is accepted if exactly one parsed note from that TXU table explains the
+difference, including any monthly amount. That note also needs no unattributed
+marker warning. Unexplained or ambiguous CSV differences still fail closed.
+
+For December 2026, ONCOR becomes 4.06 / 0.069700 and TNMP becomes 7.56 / 0.093400,
+effective December 1. Their previous rows close November 30. CNP, AEPCC, AEPNC,
+and LUBBOCK keep their existing rows. These accepted values already carry the
+charges, so consumers must not add the footnote amounts again. If TXU publishes
+ONCOR 0.068673 effective January 1 while PUCT still shows December 1, January's
+newer TXU rate wins and the December row closes December 31.
 
 There is no PUCT API. The only JSON endpoint on the domain is
 `/api/ercot/ercotstatus`, the grid-condition banner, not rates.
@@ -98,7 +129,7 @@ There is no PUCT API. The only JSON endpoint on the domain is
 Mapping to the CSV columns:
 
 - `monthly` = Customer Charge + Metering Charge
-- `perKwh` = Volumetric Charge, as published
+- `perKwh` = accepted volumetric charge from the selected source
 - `startDate` = the report's effective date
 - `endDate` = the next seasonal boundary (Aug 31 or the last day of Feb; Texas TDU
   rates reset Mar 1 and Sep 1), and the previous row for that utility is closed the
@@ -106,19 +137,23 @@ Mapping to the CSV columns:
 
 Covers `ONCOR`, `CNP`, `AEPCC`, `AEPNC`, and `TNMP` through both sources, plus
 `LUBBOCK` through TXU. The other ~30 utilities (Ohio, Illinois, Pennsylvania) are
-never touched. Bills are never an input.
+never touched. Customer bills are not updater inputs; PUCT’s published average bill
+is used to cross-check its rates.
 
 ## What makes it refuse to write
 
 A stale rate is recoverable; a wrong one silently misprices every bill check. So it
 writes nothing and exits non-zero when:
 
-- sources disagree on charges for the same effective date (different dates are normal)
+- entries within the same source disagree for the same utility and effective date
+  (PUCT versus TXU differences use PUCT with a WARN)
 - PUCT's own published average 1,000 kWh bill doesn't reconcile with the charges on
   the same report
-- a report's layout changed enough that a row is missing, duplicated, or has the
-  wrong number of columns
-- an existing CSV row has different charges for the same effective date
+- a report's layout changed enough that a required utility or total row is missing
+  or duplicated, or total values do not match the ruler's column count
+- an existing CSV row differs from the accepted source rate for the same effective
+  date, unless exactly one TXU footnote explains the stored total; all dates are
+  checked before selecting the latest, excluding TXU’s losing value
 - no utility in a TXU table matches any rate already on file
 - the proposed CSV would leave any of the five PUCT TDUs uncovered today
 
@@ -133,11 +168,12 @@ and append a new row. A CSV row newer than the sources is kept and reported.
 
 ## Known quirk: AEP publishes a rounded volumetric
 
-AEP reports `0.057` / `0.055` where the other TDUs report six decimals. Their own
-average-bill figures imply `0.05690` and `0.055310`. The CSV gets the published
-number, matching what's already in the file, and the run prints the implied value
-next to it. On 1,000 kWh the gap is about a dime a month. Say the word and it can
-write the implied figure instead.
+AEP can print three-decimal volumetrics, such as 0.057 for Central and 0.056 for
+North. Agreement with a precise rate requires matching monthly charges, the precise
+rate rounding to the printed value, and the published PUCT average bill implying a
+rate within 0.000020/kWh of the precise value. When those checks pass, retain the
+precise rate (0.056898 / 0.055751 in the December fixture). Otherwise, a same-date
+PUCT/TXU difference uses PUCT and warns; a same-date CSV conflict still fails closed.
 
 ## TLS note
 

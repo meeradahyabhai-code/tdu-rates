@@ -39,14 +39,16 @@ def test_november_rounding_preserves_precision_and_origins(utility, printed, bil
     assert f"perKwh {precise:.8f}  effective 11/01/2026  [PUCT + TXU]" in capsys.readouterr().out
 
 
-def test_september_rounding_still_fails_closed():
+def test_september_difference_uses_puct_but_csv_conflict_still_fails_closed():
     effective = date(2026, 9, 1)
     low = m.Rate("AEPCC", 3.24, 0.058, effective, 61.07, "PUCT", puct_published_bill=True)
     high = m.Rate("AEPCC", 3.24, 0.057554, effective, None, "supplier")
     assert low.derived_per_kwh == 0.057830
-    for first, second in ((low, high), (high, low)):
-        with pytest.raises(SystemExit, match="SOURCE CONFLICT"):
-            m.merge_sources([first], [second])
+    assert not m._same_rate(low, high)
+    merged, agreements = m.merge_sources([low], [high])
+    assert merged[0].per_kwh == low.per_kwh
+    assert merged[0].origin == "PUCT; TXU differs: 0.057554"
+    assert agreements == []
     row = dict(utility="AEPCC", monthly="3.24", perKwh="0.057554",
                startDate="09/01/2026", endDate="02/28/2027")
     with pytest.raises(SystemExit, match="SOURCE CONFLICT"):

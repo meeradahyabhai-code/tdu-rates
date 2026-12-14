@@ -539,7 +539,7 @@ def t_txu_future_cutoff_allows_exactly_120_days():
     assert "skipping Updated 10/04/2026" in out.getvalue()
 
 
-def t_txu_column_swap_is_rejected_including_older_table():
+def t_txu_column_swap_maps_by_name_including_older_table():
     for text in (TXU_TEXT, TXU_OCT_TEXT):
         lines = text.splitlines(keepends=True)
         titles = [i for i, line in enumerate(lines) if "(Total Per Month" in line]
@@ -556,7 +556,15 @@ def t_txu_column_swap_is_rejected_including_older_table():
                 raw = lines[i].rstrip("\n").ljust(right)
                 first, second = raw[left:middle].strip(), raw[middle:right].strip()
                 swapped[i] = raw[:left] + second.center(middle-left) + first.center(right-middle) + raw[right:] + "\n"
-            raises(lambda: m.parse_txu_text("".join(swapped)), "unexpected utility order")
+            original = m.parse_txu_text(text)
+            parsed = m.parse_txu_text("".join(swapped))
+            changed_date = original[titles.index(title_i) * 6].effective
+            for before, after in zip(original, parsed):
+                expected_code = ({"ONCOR": "CNP", "CNP": "ONCOR"}.get(before.utility, before.utility)
+                                 if before.effective == changed_date else before.utility)
+                eq(after.utility, expected_code)
+                eq((after.monthly, after.per_kwh, after.effective),
+                   (before.monthly, before.per_kwh, before.effective))
     raises(lambda: m.parse_txu_text(TXU_TEXT.replace("AEP TEXAS", "AEP      ", 1)), "expected utility")
 
 
@@ -568,7 +576,10 @@ def t_txu_six_value_guard_and_missing_older_rows():
             for i in indices:
                 bad = lines.copy()
                 bad[i] = re.sub(r"\s+\S+\s*$", "", bad[i])
-                raises(lambda: m.parse_txu_text("\n".join(bad)), "expected 6")
+                # The monthly ruler now determines column count. A missing dollar
+                # cell corrupts the reconstructed names and fails at that guard.
+                raises(lambda: m.parse_txu_text("\n".join(bad)),
+                       "expected 6" if "kWh" in label else "names read per column")
                 bad = lines.copy()
                 del bad[i]
                 raises(lambda: m.parse_txu_text("\n".join(bad)), "row" if "kWh" in label else "ruler")
@@ -605,9 +616,13 @@ def t_source_newest_wins_both_directions_and_input_orders():
         eq(chosen["ONCOR"], puct[1])
 
 
-def t_same_date_conflict_in_older_table_is_not_hidden():
+def t_older_cross_source_difference_warns_but_same_source_conflict_fails():
     puct = [_rate("CNP", 4.90, .065333, date(2026, 9, 29))]
-    raises(lambda: m.merge_sources(puct, m.parse_txu_text(TXU_OCT_TEXT)), "SOURCE CONFLICT")
+    out = io.StringIO()
+    with redirect_stdout(out):
+        merged, _ = m.merge_sources(puct, m.parse_txu_text(TXU_OCT_TEXT))
+    assert "WARN CNP 09/29/2026" in out.getvalue()
+    eq(next(r for r in merged if r.utility == "CNP").effective, date(2026, 10, 4))
     rates = m.parse_txu_text(TXU_OCT_TEXT)
     raises(lambda: m.merge_sources([], rates + [_rate("ONCOR", 99, .068673, date(2026, 10, 4))]), "SOURCE CONFLICT")
 
@@ -641,7 +656,7 @@ def t_csv_same_date_conflict_cannot_hide_behind_newer_candidate():
     m.validate_csv_sources([old, new], rows)
 
 
-def t_same_date_conflict_cli_exits_nonzero_and_writes_nothing():
+def t_same_source_conflict_cli_exits_nonzero_and_writes_nothing():
     path = _temp_csv(COVERED_CSV)
     try:
         before = Path(path).read_bytes()
@@ -652,7 +667,7 @@ from unittest.mock import patch
 import puc_tdu as m
 r = m.Rate("CNP", 4.90, .065333, date(2026, 10, 4), 70.233, "PUCT")
 t = m.Rate("CNP", 4.90, .064130, date(2026, 10, 4), 69.030, "TXU")
-with patch.object(m, "fetch_all", return_value=[r]), patch.object(m, "fetch_txu", return_value=[t]):
+with patch.object(m, "fetch_all", return_value=[]), patch.object(m, "fetch_txu", return_value=[r, t]):
     raise SystemExit(m.main([sys.argv[1], "--no-strict"]))
 '''
         result = subprocess.run([sys.executable, "-c", script, path], cwd=Path(__file__).parent,
